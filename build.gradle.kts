@@ -29,7 +29,7 @@ subprojects {
     apply(plugin = "maven-publish")
 
     extensions.configure<JavaPluginExtension> {
-        toolchain.languageVersion = JavaLanguageVersion.of(25)
+        toolchain.languageVersion = JavaLanguageVersion.of(27)
         withSourcesJar()
         withJavadocJar()
     }
@@ -37,8 +37,8 @@ subprojects {
     repositories {
         mavenCentral {
             content {
-                excludeGroupByRegex("org\\.tavall(?:\\..*)?")
-                excludeGroupByRegex("com\\.tavall(?:\\..*)?")
+                excludeGroupByRegex("org\.tavall(?:\..*)?")
+                excludeGroupByRegex("com\.tavall(?:\..*)?")
             }
         }
     }
@@ -83,19 +83,6 @@ subprojects {
             create<MavenPublication>("mavenJava") {
                 from(components["java"])
                 artifactId = project.name
-            }
-        }
-        repositories {
-            val token = providers.environmentVariable("GITHUB_TOKEN")
-            if (token.isPresent) {
-                maven {
-                    name = "GitHubPackages"
-                    url = uri("https://maven.pkg.github.com/TavallStudios/tavall-cache")
-                    credentials {
-                        username = providers.environmentVariable("GITHUB_ACTOR").orNull
-                        password = token.get()
-                    }
-                }
             }
         }
     }
