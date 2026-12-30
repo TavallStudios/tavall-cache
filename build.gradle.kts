@@ -1,3 +1,4 @@
+import org.gradle.api.tasks.Copy
 import java.util.zip.ZipFile
 
 plugins {
@@ -34,7 +35,12 @@ subprojects {
     }
 
     repositories {
-        mavenCentral()
+        mavenCentral {
+            content {
+                excludeGroupByRegex("org\\.tavall(?:\\..*)?")
+                excludeGroupByRegex("com\\.tavall(?:\\..*)?")
+            }
+        }
     }
 
     dependencyLocking {
@@ -186,4 +192,28 @@ project(":abstract-cache-suite") {
         useJUnitPlatform()
         shouldRunAfter(tasks.named("test"))
     }
+}
+
+
+val tavallCiArtifactModules = listOf(
+    ":abstract-cache-system",
+    ":abstract-cache-semantic",
+    ":abstract-cache-storage-memory",
+    ":abstract-cache-storage-disk",
+    ":abstract-cache-storage-redis",
+    ":abstract-cache-storage-mongo",
+    ":abstract-cache-storage-postgres",
+    ":abstract-cache-storage-qdrant"
+)
+
+tasks.register<Copy>("stageTavallCiArtifacts") {
+    tavallCiArtifactModules.forEach { modulePath ->
+        val module = project(modulePath)
+        val binaryJar = module.tasks.named<Jar>("jar")
+        dependsOn(binaryJar)
+        from(binaryJar.flatMap { it.archiveFile }) {
+            rename { "${module.name}.jar" }
+        }
+    }
+    into(layout.buildDirectory.dir("tavall-ci-artifacts"))
 }
