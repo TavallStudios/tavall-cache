@@ -37,8 +37,8 @@ subprojects {
     repositories {
         mavenCentral {
             content {
-                excludeGroupByRegex("org\.tavall(?:\..*)?")
-                excludeGroupByRegex("com\.tavall(?:\..*)?")
+                excludeGroupByRegex("org\\.tavall(?:\\..*)?")
+                excludeGroupByRegex("com\\.tavall(?:\\..*)?")
             }
         }
     }
