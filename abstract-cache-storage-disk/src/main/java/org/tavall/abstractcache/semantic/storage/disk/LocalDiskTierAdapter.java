@@ -8,8 +8,11 @@ import org.tavall.abstractcache.semantic.spi.StoredCacheRecord;
 import org.tavall.abstractcache.semantic.spi.StoredCacheRecordSerializer;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -52,8 +55,11 @@ public final class LocalDiskTierAdapter implements CacheTierAdapter {
         }
         try {
             return Optional.of(readRecord(file));
-        } catch (IOException exception) {
+        } catch (UnreadableRecordException exception) {
             remove(key);
+            return Optional.empty();
+        } catch (IOException exception) {
+            // The disk failed, not the record: it may be readable next time.
             return Optional.empty();
         }
     }
@@ -63,9 +69,21 @@ public final class LocalDiskTierAdapter implements CacheTierAdapter {
         try {
             Path file = resolvePath(record.key());
             Files.createDirectories(file.getParent());
-            Path tempFile = file.resolveSibling(file.getFileName() + ".tmp");
-            Files.write(tempFile, StoredCacheRecordSerializer.serialize(record));
-            Files.move(tempFile, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            // Its own name per write: two threads may store the same key at once.
+            Path tempFile = Files.createTempFile(file.getParent(), "write", ".tmp");
+            try {
+                // On the disk, not only in the system's memory, before the caller may drop its copy.
+                try (FileChannel channel = FileChannel.open(tempFile, StandardOpenOption.WRITE)) {
+                    ByteBuffer bytes = ByteBuffer.wrap(StoredCacheRecordSerializer.serialize(record));
+                    while (bytes.hasRemaining()) {
+                        channel.write(bytes);
+                    }
+                    channel.force(true);
+                }
+                Files.move(tempFile, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(tempFile);
+            }
         } catch (IOException exception) {
             throw new IllegalStateException("failed to write local disk cache record", exception);
         }
@@ -109,8 +127,10 @@ public final class LocalDiskTierAdapter implements CacheTierAdapter {
             for (Path file : files) {
                 try {
                     records.add(readRecord(file));
-                } catch (IOException exception) {
+                } catch (UnreadableRecordException exception) {
                     Files.deleteIfExists(file);
+                } catch (IOException exception) {
+                    // Removed in the meantime, or the disk failed for a moment. The record stays as it is.
                 }
             }
         } catch (IOException exception) {
@@ -131,7 +151,15 @@ public final class LocalDiskTierAdapter implements CacheTierAdapter {
         try {
             return StoredCacheRecordSerializer.deserialize(Files.readAllBytes(file));
         } catch (RuntimeException exception) {
-            throw new IOException("failed to deserialize cache record", exception);
+            throw new UnreadableRecordException(exception);
+        }
+    }
+
+    /** The bytes were read but are no cache record. */
+    private static final class UnreadableRecordException extends IOException {
+
+        private UnreadableRecordException(RuntimeException cause) {
+            super("failed to deserialize cache record", cause);
         }
     }
 }

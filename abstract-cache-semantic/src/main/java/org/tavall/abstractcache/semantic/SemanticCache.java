@@ -67,6 +67,14 @@ public interface SemanticCache extends CacheStatsProvider, AutoCloseable {
      */
     void runMaintenanceCycle();
 
+    /**
+     * Writes every entry in hot memory to the next tier of its route, then frees its memory. Entries without
+     * a lower tier, or whose write failed, stay. Call it before a planned stop or when memory runs short.
+     *
+     * @return entries that left hot memory
+     */
+    int drainHotMemory();
+
     @Override
     SemanticCacheStats snapshotStats();
 

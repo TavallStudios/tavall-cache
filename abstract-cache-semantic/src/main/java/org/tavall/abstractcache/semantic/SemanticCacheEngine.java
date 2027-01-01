@@ -19,6 +19,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
@@ -28,6 +29,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Default semantic cache engine implementation.
@@ -42,6 +44,8 @@ final class SemanticCacheEngine implements SemanticCache {
     private final Clock clock;
     private final Duration maintenanceInterval;
     private final int scanBatchSize;
+    private final long hotMemoryLimitBytes;
+    private final ReentrantLock draining = new ReentrantLock();
     private final ScheduledExecutorService scheduler;
     private final boolean ownsScheduler;
     private final LongAdder hits;
@@ -60,7 +64,8 @@ final class SemanticCacheEngine implements SemanticCache {
             Clock clock,
             Duration maintenanceInterval,
             ScheduledExecutorService scheduler,
-            int scanBatchSize
+            int scanBatchSize,
+            long hotMemoryLimitBytes
     ) {
         this.cacheName = Objects.requireNonNull(cacheName, "cacheName cannot be null");
         this.adapters = new EnumMap<>(adapters);
@@ -68,6 +73,7 @@ final class SemanticCacheEngine implements SemanticCache {
         this.clock = Objects.requireNonNull(clock, "clock cannot be null");
         this.maintenanceInterval = Objects.requireNonNull(maintenanceInterval, "maintenanceInterval cannot be null");
         this.scanBatchSize = scanBatchSize;
+        this.hotMemoryLimitBytes = hotMemoryLimitBytes;
         this.hits = new LongAdder();
         this.misses = new LongAdder();
         this.hitsByTier = createTierCounterMap();
@@ -86,7 +92,7 @@ final class SemanticCacheEngine implements SemanticCache {
                 this.ownsScheduler = false;
             }
             this.scheduler.scheduleWithFixedDelay(
-                    this::runMaintenanceCycle,
+                    this::runScheduledMaintenance,
                     maintenanceInterval.toMillis(),
                     maintenanceInterval.toMillis(),
                     TimeUnit.MILLISECONDS
@@ -124,6 +130,7 @@ final class SemanticCacheEngine implements SemanticCache {
         if (!writeToFirstHealthyStage(seedRecord, 0, now)) {
             throw new IllegalStateException("no healthy adapter available for semantic cache write");
         }
+        keepWithinLimit();
     }
 
     @Override
@@ -138,6 +145,7 @@ final class SemanticCacheEngine implements SemanticCache {
 
         Instant now = clock.instant();
         RouteDecision routeDecision = routingPolicy.decide(key, READ_ROUTE_TTL);
+        Instant newest = Instant.MIN;
         for (RouteStage stage : routeDecision.stages()) {
             CacheTierAdapter adapter = adapters.get(stage.tier());
             if (adapter == null || !adapter.isAvailable()) {
@@ -153,7 +161,13 @@ final class SemanticCacheEngine implements SemanticCache {
             }
 
             StoredCacheRecord record = maybeRecord.get();
+            if (record.createdAt().isBefore(newest)) {
+                // A lower tier still holds the value that a later write replaced.
+                continue;
+            }
             if (record.isExpired(now)) {
+                newest = record.createdAt();
+                demoteOrEvict(record, adapter, now);
                 continue;
             }
 
@@ -292,6 +306,53 @@ final class SemanticCacheEngine implements SemanticCache {
         }
     }
 
+    /** One failed cycle must not end the schedule: an executor drops a task that throws. */
+    private void runScheduledMaintenance() {
+        try {
+            runMaintenanceCycle();
+            keepWithinLimit();
+        } catch (RuntimeException exception) {
+            adapterWriteFailures.increment();
+        }
+    }
+
+    @Override
+    public int drainHotMemory() {
+        return drainTo(0L);
+    }
+
+    private void keepWithinLimit() {
+        CacheTierAdapter hot = adapters.get(CacheTier.HOT_MEMORY);
+        if (hot != null && hot.heldBytes() > hotMemoryLimitBytes) {
+            // Somewhat below the limit, so the next write does not start over.
+            drainTo(hotMemoryLimitBytes / 10 * 9);
+        }
+    }
+
+    private int drainTo(long targetBytes) {
+        CacheTierAdapter hot = adapters.get(CacheTier.HOT_MEMORY);
+        if (hot == null || !draining.tryLock()) {
+            return 0;
+        }
+        try {
+            List<StoredCacheRecord> records = new ArrayList<>(hot.snapshotRecords());
+            records.sort(Comparator.comparing(StoredCacheRecord::createdAt));
+            Instant now = clock.instant();
+            int moved = 0;
+            for (StoredCacheRecord record : records) {
+                if (targetBytes > 0 && hot.heldBytes() <= targetBytes) {
+                    break;
+                }
+                if (demote(record, hot, now) == Demotion.MOVED) {
+                    moved++;
+                }
+            }
+            return moved;
+        } finally {
+            draining.unlock();
+        }
+    }
+
     private boolean promoteRecord(StoredCacheRecord record, Instant now) {
         if (record.routeIndex() == 0) {
             return false;
@@ -318,28 +379,41 @@ final class SemanticCacheEngine implements SemanticCache {
     }
 
     private void demoteOrEvict(StoredCacheRecord record, CacheTierAdapter currentAdapter, Instant now) {
+        // A lower tier exists but did not take the record: keep it here and try again in the next cycle.
+        if (demote(record, currentAdapter, now) == Demotion.NO_LOWER_TIER) {
+            currentAdapter.remove(record);
+            terminalEvictions.increment();
+        }
+    }
+
+    private enum Demotion { MOVED, FAILED, NO_LOWER_TIER }
+
+    /** The record leaves its tier only after a lower one has stored it. */
+    private Demotion demote(StoredCacheRecord record, CacheTierAdapter currentAdapter, Instant now) {
+        Demotion result = Demotion.NO_LOWER_TIER;
         for (int index = record.routeIndex() + 1; index < record.routeStages().size(); index++) {
             CacheTierAdapter nextAdapter = adapters.get(record.routeStages().get(index).tier());
-            if (nextAdapter == null || !nextAdapter.isAvailable()) {
+            if (nextAdapter == null) {
                 adapterAvailabilitySkips.increment();
                 continue;
             }
+            if (!nextAdapter.isAvailable()) {
+                adapterAvailabilitySkips.increment();
+                result = Demotion.FAILED;
+                continue;
+            }
             try {
-                StoredCacheRecord demotedRecord = record.moveToStage(
-                        index,
-                        now.plus(record.routeStages().get(index).ttl())
-                );
-                nextAdapter.put(demotedRecord);
-                currentAdapter.remove(record.key());
-                demotions.increment();
-                return;
+                nextAdapter.put(record.moveToStage(index, now.plus(record.routeStages().get(index).ttl())));
             } catch (RuntimeException exception) {
                 adapterWriteFailures.increment();
+                result = Demotion.FAILED;
+                continue;
             }
+            currentAdapter.remove(record);
+            demotions.increment();
+            return Demotion.MOVED;
         }
-
-        currentAdapter.remove(record.key());
-        terminalEvictions.increment();
+        return result;
     }
 
     private boolean writeToFirstHealthyStage(StoredCacheRecord record, int startingIndex, Instant now) {
