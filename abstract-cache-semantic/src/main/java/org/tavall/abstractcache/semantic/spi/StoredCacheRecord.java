@@ -53,6 +53,10 @@ public final class StoredCacheRecord {
         return payloadBytes.clone();
     }
 
+    public int payloadLength() {
+        return payloadBytes.length;
+    }
+
     public String codecId() {
         return codecId;
     }

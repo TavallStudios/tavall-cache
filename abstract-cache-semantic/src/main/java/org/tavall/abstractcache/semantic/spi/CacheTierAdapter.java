@@ -45,6 +45,26 @@ public interface CacheTierAdapter {
     void remove(SemanticCacheKey key);
 
     /**
+     * Removes a record only while it is still the stored one, so a value written in the meantime stays.
+     *
+     * @param record the record that was read before
+     */
+    default void remove(StoredCacheRecord record) {
+        Optional<StoredCacheRecord> stored = get(record.key());
+        if (stored.isPresent() && stored.get().createdAt().equals(record.createdAt())
+                && stored.get().expiresAt().equals(record.expiresAt())) {
+            remove(record.key());
+        }
+    }
+
+    /**
+     * @return payload bytes this tier holds in this process, or {@code 0} when it holds none here
+     */
+    default long heldBytes() {
+        return 0L;
+    }
+
+    /**
      * Returns expired records up to the supplied limit.
      *
      * @param now current instant

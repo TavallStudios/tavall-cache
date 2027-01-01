@@ -26,6 +26,7 @@ public final class SemanticCacheBuilder {
     private Duration maintenanceInterval;
     private ScheduledExecutorService scheduler;
     private int scanBatchSize;
+    private long hotMemoryLimitBytes = Long.MAX_VALUE;
 
     public SemanticCacheBuilder() {
         this.cacheName = "semantic-cache-" + UUID.randomUUID();
@@ -140,6 +141,18 @@ public final class SemanticCacheBuilder {
         return this;
     }
 
+    /**
+     * Keeps at most this many payload bytes in hot memory. The oldest entries beyond it are written to the
+     * next tier of their route first and leave memory only once that write succeeded.
+     */
+    public SemanticCacheBuilder withHotMemoryLimit(long bytes) {
+        if (bytes <= 0) {
+            throw new IllegalArgumentException("hot memory limit must be positive");
+        }
+        this.hotMemoryLimitBytes = bytes;
+        return this;
+    }
+
     public SemanticCache build() {
         if (!adapters.containsKey(CacheTier.HOT_MEMORY)) {
             adapters.put(
@@ -154,7 +167,8 @@ public final class SemanticCacheBuilder {
                 clock,
                 maintenanceInterval,
                 scheduler,
-                scanBatchSize
+                scanBatchSize,
+                hotMemoryLimitBytes
         );
     }
 
